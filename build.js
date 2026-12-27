@@ -6,7 +6,7 @@ const PASS = new Set(["minecraft:short_grass", "minecraft:tall_grass", "minecraf
   "minecraft:large_fern", "minecraft:snow_layer", "minecraft:dandelion", "minecraft:poppy"]);
 const BUILD_TIME_SCALE = 1; // テスト中は 0.1 などにすると建築が早くなります
 
-// 素材定義（[アイテムID, 必要数, 表示名]）
+// 素材定義（[アイテムID, 必要数, 表示名]）※一軒家と商店はガラスなし
 const MAT_HOUSE = [["minecraft:cobblestone", 16, "丸石"], ["minecraft:oak_planks", 16, "オークの木材"]];
 const MAT_APT = [["minecraft:cobblestone", 32, "丸石"], ["minecraft:oak_planks", 24, "オークの木材"], ["minecraft:glass", 8, "ガラス"]];
 const MAT_MANSION = [["minecraft:stone", 48, "石"], ["minecraft:iron_ingot", 8, "鉄インゴット"], ["minecraft:glass", 16, "ガラス"]];
@@ -18,6 +18,8 @@ const MAT_HOSPITAL = [["minecraft:stone", 40, "石"], ["minecraft:iron_ingot", 8
 const MAT_SCHOOL = [["minecraft:cobblestone", 40, "丸石"], ["minecraft:oak_planks", 24, "オークの木材"], ["minecraft:glass", 12, "ガラス"]];
 const MAT_FAC_S = [["minecraft:stone", 32, "石"], ["minecraft:iron_ingot", 12, "鉄インゴット"]];
 const MAT_FAC_L = [["minecraft:stone", 80, "石"], ["minecraft:iron_ingot", 32, "鉄インゴット"]];
+
+const HOMES_SET = new Set(["house", "apartment", "mansion", "complex"]);
 
 const load = () => JSON.parse(world.getDynamicProperty("sora:data") ?? '{"next":0,"teams":{}}');
 const save = (d) => world.setDynamicProperty("sora:data", JSON.stringify(d));
@@ -486,6 +488,35 @@ function problem(bp, pl, t) {
   return null;
 }
 
+// 建てる前の警告・ヒント
+function siteWarning(kind, bp, pl, t) {
+  const fp = footprint(bp, pl);
+  const mx = (fp.x1 + fp.x2 + 1) / 2, mz = (fp.z1 + fp.z2 + 1) / 2;
+  const list = t?.buildings ?? [];
+  if (HOMES_SET.has(kind)) {
+    const nearFac = list.filter((b) =>
+      (b.type === "factory_s" || b.type === "factory_l") &&
+      Math.hypot(b.x + b.sx / 2 - mx, b.z + b.sz / 2 - mz) <= (b.type === "factory_l" ? 32 : 20));
+    if (nearFac.length >= 2) return "§c警告：工場に囲まれて汚染がひどくなります";
+    if (nearFac.length === 1) return "§e注意：工場の近くです（空気・満足度が下がります）";
+    if (list.some((b) => (b.type === "park" || b.type === "bigpark") &&
+      Math.hypot(b.x + b.sx / 2 - mx, b.z + b.sz / 2 - mz) <= (b.type === "bigpark" ? 30 : 22))) {
+      return "§a良い場所：公園が近く環境が良くなります";
+    }
+  } else if (kind === "factory_s" || kind === "factory_l") {
+    const r = kind === "factory_l" ? 32 : 20;
+    if (list.some((b) => HOMES_SET.has(b.type) && Math.hypot(b.x + b.sx / 2 - mx, b.z + b.sz / 2 - mz) <= r)) {
+      return "§e注意：住宅の近くです（周辺が大気汚染になります）";
+    }
+  } else if (kind === "park" || kind === "bigpark") {
+    const r = kind === "bigpark" ? 30 : 22;
+    if (list.some((b) => HOMES_SET.has(b.type) && Math.hypot(b.x + b.sx / 2 - mx, b.z + b.sz / 2 - mz) <= r)) {
+      return "§a良い場所：周囲の住宅の環境・空気が上がります";
+    }
+  }
+  return null;
+}
+
 // ---------- 仮の枠 ----------
 const sessions = new Map();
 
@@ -509,9 +540,12 @@ system.runInterval(() => {
       s.key = key;
       const t = load().teams[s.team];
       s.err = problem(bp, pl, t);
+      s.warn = s.err ? null : siteWarning(s.kind, bp, pl, t);
     }
     drawFrame(p, bp, pl, s.err ? "minecraft:villager_angry" : "minecraft:villager_happy");
-    p.onScreenDisplay.setActionBar(s.err ?? `コンパス：建築開始（${Math.max(1, Math.round(bp.sec * BUILD_TIME_SCALE))}秒） ／ しゃがみ＋コンパス：やめる`);
+    p.onScreenDisplay.setActionBar(
+      s.err ?? `${s.warn ? `${s.warn}　` : ""}コンパス：建築開始（${Math.max(1, Math.round(bp.sec * BUILD_TIME_SCALE))}秒） ／ しゃがみ＋コンパス：やめる`
+    );
   }
 }, 8);
 
@@ -559,7 +593,6 @@ system.runInterval(() => {
         }
         continue;
       }
-      // 未読み込みの時は完成を次回へ持ち越す
       if (!dim.getBlock({ x: job.ax, y: job.gy, z: job.az })) { rest.push(job); continue; }
       const pl = makePlacer(bp, job.ax, job.az, job.gy, { x: job.f[0], z: job.f[1] });
       (t.buildings ??= []).push({
@@ -603,6 +636,8 @@ function confirm(player, s) {
   save(d);
   sessions.delete(player.id);
   player.sendMessage(`${bp.name}の建築を始めました（-${bp.cost}円／あと約${sec}秒で完成）`);
+  const wmsg = siteWarning(s.kind, bp, pl, t);
+  if (wmsg) player.sendMessage(wmsg);
 }
 
 // main.js から呼ぶ：コンパスを使った時、建設中なら true
@@ -643,6 +678,7 @@ export async function buildMenu(player, id) {
   player.sendMessage("建てたい場所に立って、向きを決めてください。入口はあなたの方を向きます");
 }
 
+// zone.js から呼ぶ
 export function autoBuildSpec(kind) {
   const bp = BUILDINGS[kind];
   return bp ? { w: bp.w, d: bp.d, h: bp.h, cost: bp.cost, name: bp.name } : null;
