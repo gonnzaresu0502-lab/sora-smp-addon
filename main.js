@@ -1,5 +1,6 @@
 import { world, system, ItemStack } from "@minecraft/server";
 import { ActionFormData, ModalFormData } from "@minecraft/server-ui";
+import { load, save } from "./storage.js";
 import { buildMenu, placingUse } from "./build.js";
 import { shopMenu, atShop, storefront } from "./shop.js";
 import { infoMenu, taxMenu, annexMenu, hasAnnexOffer } from "./economy.js";
@@ -17,8 +18,6 @@ const SHAPES = ["丸型", "四角型", "でこぼこ型"];
 const CYCLE = 20 * 60 * 20; // 20分
 
 // ---------- データ ----------
-const load = () => JSON.parse(world.getDynamicProperty("sora:data") ?? '{"next":0,"teams":{}}');
-const save = (d) => world.setDynamicProperty("sora:data", JSON.stringify(d));
 const teamOf = (d, p) => Object.keys(d.teams).find((id) => d.teams[id].members[p.id]);
 const getMoney = (p) => p.getDynamicProperty("sora:money") ?? 0;
 const addMoney = (p, n) => {
@@ -105,7 +104,7 @@ world.afterEvents.playerSpawn.subscribe(({ player, initialSpawn }) => {
 
 world.afterEvents.itemUse.subscribe(({ itemStack, source }) => {
   if (itemStack.typeId !== "minecraft:compass") return;
-   if (placingUse(source) || landUse(source) || zoneUse(source)) return;
+  if (placingUse(source) || landUse(source) || zoneUse(source)) return;
   system.run(() => (teamOf(load(), source) ? mainMenu(source) : joinMenu(source)));
 });
 
@@ -142,8 +141,10 @@ async function createTeam(player) {
   try {
     await buildIsland(center, shape, `sora_island_${n}`);
     const d2 = load();
-    d2.teams[n] = { name, center, money: 0, slots: 5, requests: {},
-      members: { [player.id]: { name: player.name, role: "市長" } } };
+    d2.teams[n] = {
+      name, center, money: 0, slots: 5, requests: {},
+      members: { [player.id]: { name: player.name, role: "市長" } },
+    };
     save(d2);
     goHome(player, center);
     world.sendMessage(`新しい国「${name}」ができました！`);
@@ -156,6 +157,14 @@ async function createTeam(player) {
 const goHome = (p, c) => p.teleport(
   { x: c.x + 0.5, y: c.y + 1, z: c.z + 0.5 },
   { dimension: world.getDimension("overworld") });
+
+function islandTeleportMenu(player, t) {
+  const islands = [
+    [t.name, t.center],
+    ...(t.annexed ?? []).map((a) => [`${a.name}（併合島）`, a.center]),
+  ];
+  menu(player, "島へ移動", "どの島へ移動しますか？", islands.map(([label, c]) => [label, () => goHome(player, c)]));
+}
 
 // ---------- 島の形 ----------
 const ISLAND_ORES = [ // [ブロック, 出る確率(%)]
@@ -181,10 +190,9 @@ async function buildIsland(c, shape, areaId) {
     await new Promise((resolve, reject) => {
       system.runJob((function* () {
         try {
-          // 地面
           for (let x = -34; x <= 34; x++) {
             for (let z = -34; z <= 34; z++) {
-              let t; // 中心0、ふち1
+              let t;
               if (shape === 1) t = Math.max(Math.abs(x), Math.abs(z)) / 24;
               else {
                 const a = Math.atan2(z, x);
@@ -199,14 +207,12 @@ async function buildIsland(c, shape, areaId) {
               }
             }
           }
-          // 木
           for (const [tx, tz] of [[-14, -12], [15, 8], [-9, 16]]) {
             for (let x = -1; x <= 1; x++)
               for (let z = -1; z <= 1; z++)
                 for (let y = 4; y <= 5; y++) put(tx + x, y, tz + z, "minecraft:oak_leaves");
             for (let y = 1; y <= 4; y++) put(tx, y, tz, "minecraft:oak_log");
           }
-          // 仮拠点（7×7の木の家）
           for (let x = -3; x <= 3; x++)
             for (let z = -3; z <= 3; z++) {
               put(x, 0, z, "minecraft:oak_planks");
@@ -220,10 +226,8 @@ async function buildIsland(c, shape, areaId) {
           put(-1, 1, -2, "minecraft:furnace");
           put(2, 1, -2, "minecraft:chest");
           put(2, 1, 2, "minecraft:lantern");
-          // ベッド
           for (const [dz, head] of [[0, false], [1, true]])
             dim.runCommand(`setblock ${c.x - 2} ${c.y + 1} ${c.z + dz} bed ["direction"=0,"head_piece_bit"=${head}]`);
-          // チェストの中身
           const chest = dim.getBlock({ x: c.x + 2, y: c.y + 1, z: c.z - 2 })
             .getComponent("minecraft:inventory").container;
           for (const [item, count] of [
@@ -244,15 +248,14 @@ async function buildIsland(c, shape, areaId) {
 // ---------- メインメニュー ----------
 const PERMS = { withdraw: "国庫の出金", slot: "メンバー枠の購入", member: "参加承認と正式・仮の変更", build: "建設（建物の設置）", tax: "税率の変更" };
 const rolesOf = (t) => (t.roles ??= {
-    財務担当: { withdraw: true, slot: true, tax: true },
-    建設担当: { build: true }, 貿易担当: {}, 防衛担当: {}, メンバー: {},
+  財務担当: { withdraw: true, slot: true, tax: true },
+  建設担当: { build: true }, 貿易担当: {}, 防衛担当: {}, メンバー: {},
 });
 const isMayor = (t, p) => t.members[p.id]?.role === "市長";
 const can = (t, p, perm) => isMayor(t, p) ||
   (!!t.members[p.id] && !t.members[p.id].temp && !!rolesOf(t)[t.members[p.id].role]?.[perm]);
 const regulars = (t) => Object.values(t.members).filter((m) => !m.temp).length;
 
-// データを読み直し、権限を確認してから変更する
 function update(player, id, perm, change) {
   const d = load(), t = d.teams[id];
   if (perm === "mayor" ? !isMayor(t, player) : perm && !can(t, player, perm))
@@ -264,30 +267,22 @@ function update(player, id, perm, change) {
   player.sendMessage("完了しました");
 }
 
-function islandTeleportMenu(player, id) {
-  const t = load().teams[id];
-  if (!t.annexed?.length) return goHome(player, t.center);
-  menu(player, "島へ移動", "どの島へ移動しますか？", [
-    [`${t.name}（本島）`, () => goHome(player, t.center)],
-    ...t.annexed.map((a) => [`${a.name}（旧・併合島）`, () => goHome(player, a.center)]),
-  ]);
-}
-
 function mainMenu(player) {
   const d = load(), id = teamOf(d, player), t = d.teams[id];
   const me = t.members[player.id];
-     menu(player, t.name, `役職: ${me.role}${me.temp ? "（仮）" : ""}`, [
+  menu(player, t.name, `役職: ${me.role}${me.temp ? "（仮）" : ""}`, [
+    ...(hasAnnexOffer(id) ? [["§e【合併提案】確認する", () => annexMenu(player, id)]] : []),
     ...(atShop(player, id) ? [["【商店】アイテム購入", () => storefront(player, id)]] : []),
     ["お金", () => moneyMenu(player, id)],
     ["役職", () => roleMenu(player, id)],
     ["建設", () => buildMenu(player, id)],
-    ["土地の拡張", () => landMenu(player, id)],
+    ["土地・道路の整備", () => landMenu(player, id)],
+    ["自作建物・区画", () => zoneMenu(player, id)],
     ["商店", () => shopMenu(player, id)],
     ["国の情報", () => infoMenu(player, id)],
-    [hasAnnexOffer(id) ? "【提案あり】外交・併合" : "外交・併合", () => annexMenu(player, id)],
     ["税率の設定", () => taxMenu(player, id)],
-    ["自由建築・ゾーン", () => zoneMenu(player, id)],
-    ["島へ移動", () => islandTeleportMenu(player, id)],
+    ["合併・併合", () => annexMenu(player, id)],
+    ["島へ移動", () => (t.annexed?.length ? islandTeleportMenu(player, t) : goHome(player, t.center))],
     ["国のランキング", () => player.sendMessage(Object.values(load().teams)
       .sort((a, b) => b.money - a.money)
       .map((x, i) => `${i + 1}位 ${x.name}：${x.money}円`).join("\n"))],
@@ -313,8 +308,10 @@ function moneyMenu(player, id) {
 }
 
 function rewardTable(player) {
-  const names = { coal_ore: "石炭", copper_ore: "銅", iron_ore: "鉄", lapis_ore: "ラピス",
-    redstone_ore: "レッドストーン", gold_ore: "金", emerald_ore: "エメラルド", diamond_ore: "ダイヤ" };
+  const names = {
+    coal_ore: "石炭", copper_ore: "銅", iron_ore: "鉄", lapis_ore: "ラピス",
+    redstone_ore: "レッドストーン", gold_ore: "金", emerald_ore: "エメラルド", diamond_ore: "ダイヤ",
+  };
   const ores = Object.entries(names).map(([k, n]) => `${n}鉱石: ${ORES[k][0]}円`).join("\n");
   menu(player, "もらえるお金の表",
     `${ores}\n（適正なツルハシ、シルクタッチなし）\n\n育った作物: 2円（20分で200円まで）\n敵モブ討伐: 5円`,
@@ -361,10 +358,13 @@ function roleMenu(player, id) {
   if (isMayor(t, player)) buttons.push(
     ["役職の設定（追加）", () => addRole(player, id)],
     ["権限の設定", () => permMenu(player, id)],
-    ["役職の変更", () => changeRole(player, id)]);
+    ["役職の変更", () => changeRole(player, id)],
+    ["メンバーを追放", () => kickMember(player, id)],
+    ["市長を譲る", () => transferMayor(player, id)]);
   if (can(t, player, "member")) buttons.push(
     ["参加申請", () => requests(player, id)],
     ["正式・仮の変更", () => changeStatus(player, id)]);
+  buttons.push([isMayor(t, player) ? "§c国を解散する" : "国から脱退する", () => leaveTeam(player, id)]);
   menu(player, "役職", "選んでください", buttons);
 }
 
@@ -429,4 +429,72 @@ function requests(player, id) {
         t.members[pid] = { name, role: "メンバー", temp: true };
       for (const x of Object.values(d.teams)) delete x.requests[pid];
     })]));
+}
+
+async function kickMember(player, id) {
+  const t = load().teams[id];
+  const list = Object.entries(t.members).filter(([pid, m]) => pid !== player.id && m.role !== "市長");
+  if (!list.length) return player.sendMessage("追放できるメンバーがいません");
+  const res = await show(player, new ModalFormData().title("メンバーを追放")
+    .dropdown("相手", list.map(([, m]) => `${m.name}（${m.role}${m.temp ? "・仮" : ""}）`)));
+  if (res.canceled) return;
+  const [targetId, target] = list[res.formValues[0]];
+  update(player, id, "mayor", (x) => {
+    delete x.members[targetId];
+  });
+  const tp = world.getAllPlayers().find((p) => p.id === targetId);
+  if (tp) tp.sendMessage(`「${t.name}」から追放されました`);
+}
+
+async function transferMayor(player, id) {
+  const t = load().teams[id];
+  const list = Object.entries(t.members).filter(([pid]) => pid !== player.id);
+  if (!list.length) return player.sendMessage("他のメンバーがいません");
+  const res = await show(player, new ModalFormData().title("市長を譲る")
+    .dropdown("新しい市長", list.map(([, m]) => `${m.name}（${m.role}${m.temp ? "・仮" : ""}）`)));
+  if (res.canceled) return;
+  const [targetId, target] = list[res.formValues[0]];
+  update(player, id, "mayor", (x) => {
+    if (x.members[targetId].temp && regulars(x) >= x.slots) return "正式メンバー枠が足りません（先に枠を買うか正式にしてください）";
+    x.members[targetId].role = "市長";
+    x.members[targetId].temp = false;
+    x.members[player.id].role = "メンバー";
+  });
+  const tp = world.getAllPlayers().find((p) => p.id === targetId);
+  if (tp) tp.sendMessage(`「${t.name}」の新しい市長になりました！`);
+  world.sendMessage(`「${t.name}」の市長が ${target.name} に交代しました`);
+}
+
+function leaveTeam(player, id) {
+  const t = load().teams[id];
+  if (!t || !t.members[player.id]) return;
+  if (isMayor(t, player)) {
+    if (Object.keys(t.members).length > 1) {
+      return player.sendMessage("他のメンバーがいるため脱退できません。先に「市長を譲る」を使ってください");
+    }
+    return menu(player, "国を解散", `本当に「${t.name}」を解散しますか？\n（島のブロックは残りますが、国のデータは消えます）`, [
+      ["§c解散する", () => {
+        const d = load(), cur = d.teams[id];
+        if (!cur || !isMayor(cur, player) || Object.keys(cur.members).length > 1) return;
+        const name = cur.name;
+        delete d.teams[id];
+        for (const other of Object.values(d.teams)) {
+          if (other.annexOffer?.fromId === id) delete other.annexOffer;
+        }
+        save(d);
+        world.sendMessage(`「${name}」が解散しました`);
+      }],
+      ["やめる", () => {}],
+    ]);
+  }
+  menu(player, "国から脱退", `本当に「${t.name}」から脱退しますか？`, [
+    ["脱退する", () => {
+      const d = load(), cur = d.teams[id];
+      if (!cur || !cur.members[player.id] || isMayor(cur, player)) return;
+      delete cur.members[player.id];
+      save(d);
+      player.sendMessage(`「${cur.name}」から脱退しました`);
+    }],
+    ["やめる", () => {}],
+  ]);
 }
