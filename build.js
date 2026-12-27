@@ -1,5 +1,6 @@
 import { world, system } from "@minecraft/server";
 import { ActionFormData } from "@minecraft/server-ui";
+import { load, save } from "./storage.js";
 
 const AIR = "minecraft:air";
 const PASS = new Set(["minecraft:short_grass", "minecraft:tall_grass", "minecraft:fern",
@@ -22,9 +23,6 @@ const MAT_FAC_S = [["minecraft:stone", 32, "石"], ["minecraft:iron_ingot", 12, 
 const MAT_FAC_L = [["minecraft:stone", 80, "石"], ["minecraft:iron_ingot", 32, "鉄インゴット"]];
 
 const HOMES_SET = new Set(["house", "apartment", "mansion", "complex"]);
-
-const load = () => JSON.parse(world.getDynamicProperty("sora:data") ?? '{"next":0,"teams":{}}');
-const save = (d) => world.setDynamicProperty("sora:data", JSON.stringify(d));
 const nowTicks = () => world.getDynamicProperty("sora:time") ?? 0;
 const canBuild = (t, p) => {
   const m = t.members[p.id];
