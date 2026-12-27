@@ -1,65 +1,40 @@
 import { world, system, EasingType, InputPermissionCategory as IP } from "@minecraft/server";
 import { ActionFormData, ModalFormData } from "@minecraft/server-ui";
+import { load, save } from "./storage.js";
 
-const LIMIT = 3000;        // 島の中心から広げられる距離（マス）
-const CORE = 12;           // 中心からこの距離は削れない
-const BASE_PRICE = 3;      // 土地1マスの基準価格
-const SHAVE_REFUND = 0.5;  // 土地を削る時の返金割合（半額）
-const ROAD_PRICE = 2;      // 道路1マスの価格
-const START_AREA = 2300;   // 最初の島のだいたいの面積
-const MAX_ROUND = 50;      // 丸ブラシの半径上限
-const MAX_SIDE = 100;      // 四角ブラシの一辺上限
-const MAX_ROAD_LEN = 120;  // 1回に引ける道路の長さ上限
-
-const SHAPES = ["丸（半径1〜50）", "四角（一辺1〜100）", "四角（角と角を決める）"];
-const ROAD_MODES = ["直線（始点→終点）", "カーブ（始点→曲げ点→終点）"];
+const LIMIT = 3000;          // 島の中心から広げられる距離（マス）
+const BASE_PRICE = 3;        // 1マスの値段（島が広いと上がる）
+const ROAD_PRICE = 2;        // 道路1マスの値段
+const START_AREA = 2300;     // 最初の島のだいたいの面積
+const CORE = 12;             // 削れない中心半径
+const MAX_ROUND = 50;        // 丸ブラシの最大半径
+const MAX_SIDE = 100;        // 四角ブラシの一辺の上限
+const MAX_ROAD_LEN = 120;    // 1回の道路の最大長さ
+const HEIGHTS = [30, 50, 80, 120, 160];
 const ROAD_WIDTHS = [3, 5, 7];
 const ROAD_MATS = [
-  { name: "アスファルト（灰色コンクリ）", id: "minecraft:gray_concrete", fancy: true },
-  { name: "石レンガ道", id: "minecraft:stone_bricks", fancy: false },
-  { name: "磨かれた安山岩", id: "minecraft:polished_andesite", fancy: false },
+  { name: "アスファルト（灰コンク）", id: "minecraft:gray_concrete", curb: true },
+  { name: "石レンガ道", id: "minecraft:stone_bricks", curb: false },
+  { name: "磨かれた安山岩道", id: "minecraft:polished_andesite", curb: false },
 ];
-const HEIGHTS = [30, 50, 80, 120, 160];
-const GRASS_CLEAR = new Set(["minecraft:short_grass", "minecraft:tall_grass", "minecraft:fern",
-  "minecraft:large_fern", "minecraft:snow_layer", "minecraft:dandelion", "minecraft:poppy", "minecraft:azure_bluet"]);
+const BRUSHES = [
+  { name: "丸（半径1）", r: 1 }, { name: "丸（半径2）", r: 2 }, { name: "丸（半径3）", r: 3 },
+  { name: "丸（半径5）", r: 5 }, { name: "丸（半径8）", r: 8 }, { name: "丸（半径15）", r: 15 },
+  { name: "丸（半径指定…）", r: -1 },
+  { name: "四角（角と角を決める）", r: 0 },
+];
 const ISLAND_ORES = [
   ["minecraft:coal_ore", 2], ["minecraft:iron_ore", 1], ["minecraft:copper_ore", 0.8],
   ["minecraft:gold_ore", 0.2], ["minecraft:diamond_ore", 0.05],
 ];
 const LOCKS = [IP.MoveForward, IP.MoveBackward, IP.MoveLeft, IP.MoveRight, IP.Jump];
 
-const load = () => JSON.parse(world.getDynamicProperty("sora:data") ?? '{"next":0,"teams":{}}');
-const save = (d) => world.setDynamicProperty("sora:data", JSON.stringify(d));
 const canBuild = (t, p) => {
   const m = t.members[p.id];
   if (!m) return false;
   if (m.role === "市長") return true;
   return !m.temp && !!(t.roles?.[m.role]?.build ?? m.role === "建設担当");
 };
-const clampInt = (n, min, max, fallback) => {
-  const v = Math.floor(Number(n));
-  return Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
-};
-const moveToFront = (arr, cur) => [cur, ...arr.filter((x) => x !== cur)];
-const isInsideBox = (x, z, b) => x >= b.x && x < b.x + b.sx && z >= b.z && z < b.z + b.sz;
-const onBuilding = (x, z, t) =>
-  (t.buildings ?? []).some((b) => isInsideBox(x, z, b)) ||
-  (t.buildingJobs ?? []).some((j) => isInsideBox(x, z, j));
-
-// プレイヤーに一番近い所有島（本島 or 併合島）を選ぶ
-function nearestIsland(t, pos) {
-  let best = { idx: -1, center: t.center, name: t.name, reach: t.reach ?? 36 };
-  let bestDist = Math.hypot(pos.x - t.center.x, pos.z - t.center.z);
-  (t.annexed ?? []).forEach((a, idx) => {
-    const d = Math.hypot(pos.x - a.center.x, pos.z - a.center.z);
-    if (d < bestDist) {
-      bestDist = d;
-      best = { idx, center: a.center, name: a.name, reach: a.reach ?? 36 };
-    }
-  });
-  return best;
-}
-
 function stoneType() {
   let r = Math.random() * 100;
   for (const [type, rate] of ISLAND_ORES) if ((r -= rate) < 0) return type;
@@ -73,93 +48,147 @@ async function show(player, form) {
   }
   return { canceled: true };
 }
+function nearestIsland(t, loc) {
+  const list = [
+    { key: "home", name: t.name, center: t.center },
+    ...(t.annexed ?? []).map((a, i) => ({ key: `a${i}`, name: a.name, center: a.center })),
+  ];
+  let best = list[0], bd = Infinity;
+  for (const isl of list) {
+    const d = Math.hypot(loc.x - isl.center.x, loc.z - isl.center.z);
+    if (d < bd) { bd = d; best = isl; }
+  }
+  return best;
+}
+const inAnyBuilding = (t, x, z) => (t.buildings ?? []).some((b) =>
+  x >= b.x && x < b.x + b.sx && z >= b.z && z < b.z + b.sz);
 
-// ---------- ブラシ範囲計算（拡張・削る） ----------
+// ---------- 範囲・道路の計算 ----------
 const sessions = new Map();
 
-function boundsOf(s) {
-  const cx = Math.floor(s.x), cz = Math.floor(s.z);
-  if (s.mode === 1) {
-    const len = clampInt(s.size, 1, MAX_SIDE, 5);
-    const half = Math.floor(len / 2);
-    return { x1: cx - half, x2: cx - half + len - 1, z1: cz - half, z2: cz - half + len - 1 };
-  }
-  const a = s.corner ?? { x: cx, z: cz };
-  return { x1: Math.min(a.x, cx), x2: Math.max(a.x, cx), z1: Math.min(a.z, cz), z2: Math.max(a.z, cz) };
-}
-
-function cellsOf(s) {
+function brushCells(s) {
   const cells = [], cx = Math.floor(s.x), cz = Math.floor(s.z);
-  if (s.mode === 0) {
-    const r = clampInt(s.size, 1, MAX_ROUND, 3);
+  if (s.brush.r > 0) {
+    const r = s.brush.r;
     for (let dx = -r; dx <= r; dx++) for (let dz = -r; dz <= r; dz++)
       if (dx * dx + dz * dz <= r * r + r * 0.5) cells.push([cx + dx, cz + dz]);
-    return cells;
+  } else {
+    const a = s.corner ?? { x: cx, z: cz };
+    const x1 = Math.min(a.x, cx), x2 = Math.max(a.x, cx), z1 = Math.min(a.z, cz), z2 = Math.max(a.z, cz);
+    if (x2 - x1 >= MAX_SIDE || z2 - z1 >= MAX_SIDE) return null;
+    for (let x = x1; x <= x2; x++) for (let z = z1; z <= z2; z++) cells.push([x, z]);
   }
-  const { x1, x2, z1, z2 } = boundsOf(s);
-  if (x2 - x1 + 1 > MAX_SIDE || z2 - z1 + 1 > MAX_SIDE) return null;
-  for (let x = x1; x <= x2; x++) for (let z = z1; z <= z2; z++) cells.push([x, z]);
   return cells;
 }
 
-// ---------- 道路の曲線（2次ベジェ曲線） ----------
-function bezierAt(p0, p1, p2, t) {
-  const u = 1 - t;
-  return {
-    x: u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x,
-    z: u * u * p0.z + 2 * u * t * p1.z + t * t * p2.z,
-  };
-}
-
-function roadSamples(p0, p1, p2) {
-  const approxLen = Math.hypot(p1.x - p0.x, p1.z - p0.z) + Math.hypot(p2.x - p1.x, p2.z - p1.z);
-  if (approxLen > MAX_ROAD_LEN) return { err: `長すぎます（最大${MAX_ROAD_LEN}マス）`, pts: [] };
-  const steps = Math.max(8, Math.ceil(approxLen * 2));
-  const pts = [];
-  for (let i = 0; i <= steps; i++) pts.push({ ...bezierAt(p0, p1, p2, i / steps), seg: i });
-  return { err: null, pts, approxLen };
-}
-
-function buildRoadCells(s, cur) {
-  const p0 = s.pts[0];
-  let p1, p2;
-  if (s.roadMode === 0) {
-    p2 = cur;
-    p1 = { x: (p0.x + p2.x) / 2, z: (p0.z + p2.z) / 2 };
-  } else {
-    p1 = s.pts[1];
-    p2 = cur;
-  }
-  const samp = roadSamples(p0, p1, p2);
-  if (samp.err) return { err: samp.err, cells: [], center: [] };
-  const halfW = (s.roadWidth - 1) / 2;
+function buildRoadMap(pts, width, matObj) {
   const map = new Map();
-  for (const sp of samp.pts) {
-    const minX = Math.floor(sp.x - halfW), maxX = Math.ceil(sp.x + halfW);
-    const minZ = Math.floor(sp.z - halfW), maxZ = Math.ceil(sp.z + halfW);
-    for (let x = minX; x <= maxX; x++) {
-      for (let z = minZ; z <= maxZ; z++) {
-        const d = Math.hypot(x + 0.5 - (sp.x + 0.5), z + 0.5 - (sp.z + 0.5));
-        if (d > halfW + 0.35) continue;
-        const k = `${x},${z}`;
-        const prev = map.get(k);
-        if (!prev || d < prev.d) map.set(k, { x, z, d, seg: sp.seg });
+  const half = (width - 1) / 2;
+  const samples = [];
+  if (pts.length === 2) {
+    const [p0, p1] = pts;
+    const len = Math.hypot(p1.x - p0.x, p1.z - p0.z);
+    if (len > MAX_ROAD_LEN) return { err: `長すぎます（${MAX_ROAD_LEN}マスまで）` };
+    const steps = Math.max(1, Math.ceil(len * 3));
+    const tx = (p1.x - p0.x) / (len || 1), tz = (p1.z - p0.z) / (len || 1);
+    for (let i = 0; i <= steps; i++) {
+      const u = i / steps;
+      samples.push({ x: p0.x + (p1.x - p0.x) * u, z: p0.z + (p1.z - p0.z) * u, tx, tz, dist: len * u });
+    }
+  } else if (pts.length === 3) {
+    const [p0, p1, p2] = pts;
+    const approx = Math.hypot(p1.x - p0.x, p1.z - p0.z) + Math.hypot(p2.x - p1.x, p2.z - p1.z);
+    if (approx > MAX_ROAD_LEN * 1.3) return { err: `カーブが長すぎます` };
+    const steps = Math.max(10, Math.ceil(approx * 3));
+    let arc = 0, px = p0.x, pz = p0.z;
+    for (let i = 0; i <= steps; i++) {
+      const u = i / steps, v = 1 - u;
+      const x = v * v * p0.x + 2 * v * u * p1.x + u * u * p2.x;
+      const z = v * v * p0.z + 2 * v * u * p1.z + u * u * p2.z;
+      const dx = 2 * v * (p1.x - p0.x) + 2 * u * (p2.x - p1.x);
+      const dz = 2 * v * (p1.z - p0.z) + 2 * u * (p2.z - p1.z);
+      const l = Math.hypot(dx, dz) || 1;
+      arc += Math.hypot(x - px, z - pz);
+      px = x; pz = z;
+      samples.push({ x, z, tx: dx / l, tz: dz / l, dist: arc });
+    }
+  }
+  // 優先度: 3=白線/縁石以外の上書きなし, 2=アスファルト本線, 1=縁石
+  const put = (x, z, block, pri) => {
+    const k = `${x},${z}`;
+    const prev = map.get(k);
+    if (!prev || pri >= prev.pri) map.set(k, { x, z, block, pri });
+  };
+  const dash = matObj.curb && width >= 5;
+  for (const sp of samples) {
+    const nx = -sp.tz, nz = sp.tx;
+    for (let o = -half; o <= half; o += 0.45) {
+      const bx = Math.round(sp.x + nx * o), bz = Math.round(sp.z + nz * o);
+      const absO = Math.abs(o);
+      if (matObj.curb && width >= 5 && absO >= half - 0.55) {
+        put(bx, bz, "minecraft:stone_bricks", 1);
+      } else if (dash && absO < 0.45 && Math.floor(sp.dist / 3) % 2 === 0) {
+        put(bx, bz, "minecraft:white_concrete", 3);
+      } else {
+        put(bx, bz, matObj.id, 2);
       }
     }
   }
-  return { err: null, cells: [...map.values()], center: samp.pts, halfW };
+  return { err: null, tiles: [...map.values()] };
 }
 
-// ---------- 解析（拡張・削る・道路） ----------
-function analyzeExpand(s, t) {
+function analyze(s, t) {
   const dim = world.getDimension("overworld"), y = s.c.y, memo = new Map();
   const isLand = (x, z) => {
     const k = `${x},${z}`;
     if (!memo.has(k)) { const b = dim.getBlock({ x, y, z }); memo.set(k, b === undefined ? null : !b.isAir); }
     return memo.get(k);
   };
-  const cells = cellsOf(s);
+  const unit = BASE_PRICE * Math.max(1, (t.area ?? START_AREA) / 2500);
+
+  if (s.tool === "road") {
+    const cur = { x: Math.floor(s.x), z: Math.floor(s.z) };
+    const pts = s.roadMode === "curve"
+      ? (s.pts.length === 0 ? [cur, cur, cur] : s.pts.length === 1 ? [s.pts[0], cur] : [s.pts[0], s.pts[1], cur])
+      : (s.pts.length === 0 ? [cur, cur] : [s.pts[0], cur]);
+    if (s.pts.length === 0) return { err: null, tiles: [], price: 0, isLand, msg: "始点を選んでください" };
+    if (s.roadMode === "curve" && s.pts.length === 1) {
+      const r = buildRoadMap([s.pts[0], cur], s.roadWidth, s.roadMat);
+      return { err: r.err, tiles: r.tiles ?? [], price: 0, isLand, msg: "曲がる点（真ん中）を選んでください" };
+    }
+    const r = buildRoadMap(pts, s.roadWidth, s.roadMat);
+    if (r.err) return { err: r.err, tiles: [], price: 0, isLand };
+    let err = null;
+    for (const tile of r.tiles) {
+      if (Math.abs(tile.x - s.c.x) > LIMIT || Math.abs(tile.z - s.c.z) > LIMIT) { err = `島から遠すぎます（${LIMIT}マスまで）`; break; }
+      const L = isLand(tile.x, tile.z);
+      if (L === null) { err = "まだ読み込まれていません"; break; }
+      if (!L) { err = "地面がない場所には敷けません"; break; }
+      if (inAnyBuilding(t, tile.x, tile.z)) { err = "建物と重なっています"; break; }
+    }
+    return { err, tiles: r.tiles, price: r.tiles.length * ROAD_PRICE, isLand };
+  }
+
+  const cells = brushCells(s);
   if (!cells) return { err: `広すぎます（一辺${MAX_SIDE}マスまで）`, fresh: [], price: 0, isLand };
+
+  if (s.tool === "shave") {
+    const targets = [];
+    let err = null;
+    for (const [x, z] of cells) {
+      const L = isLand(x, z);
+      if (L === null) { err = "まだ読み込まれていません"; break; }
+      if (!L) continue;
+      if (Math.hypot(x - s.c.x, z - s.c.z) <= CORE) { err = `中心${CORE}マスは削れません`; break; }
+      if (inAnyBuilding(t, x, z)) { err = "建物がある場所は削れません"; break; }
+      targets.push([x, z]);
+    }
+    if (!err && !targets.length) err = "削れる地面がありません";
+    const refund = Math.floor(targets.length * unit * 0.5);
+    return { err, fresh: targets, price: refund, isLand };
+  }
+
+  // expand
   const fresh = [];
   let touch = false, err = null;
   for (const [x, z] of cells) {
@@ -173,64 +202,66 @@ function analyzeExpand(s, t) {
     if (!fresh.length) err = "すでに地面です";
     else if (!touch) err = "島とつながっていません";
   }
-  const unit = BASE_PRICE * Math.max(1, (t.area ?? START_AREA) / 2500);
   return { err, fresh, price: Math.ceil(fresh.length * unit), isLand };
 }
 
-function analyzeShave(s, t) {
-  const dim = world.getDimension("overworld"), y = s.c.y;
-  const cells = cellsOf(s);
-  if (!cells) return { err: `広すぎます（一辺${MAX_SIDE}マスまで）`, target: [], refund: 0 };
-  const target = [];
-  let err = null;
-  for (const [x, z] of cells) {
-    if (Math.hypot(x - s.c.x, z - s.c.z) <= CORE) { err = `中心${CORE}マスは削れません`; break; }
-    if (onBuilding(x, z, t)) { err = "建物がある場所は削れません"; break; }
-    const b = dim.getBlock({ x, y, z });
-    if (!b) { err = "まだ読み込まれていません"; break; }
-    if (!b.isAir) target.push([x, z]);
-  }
-  if (!err && !target.length) err = "削れる地面がありません";
-  return { err, target, refund: Math.floor(target.length * BASE_PRICE * SHAVE_REFUND) };
-}
-
-function analyzeRoad(s, t) {
-  const needPts = s.roadMode === 0 ? 1 : 2;
-  if (s.pts.length < needPts) return { waiting: true, err: null, cells: [], center: [], price: 0 };
-  const cur = { x: Math.floor(s.x), z: Math.floor(s.z) };
-  const rc = buildRoadCells(s, cur);
-  if (rc.err) return { waiting: false, err: rc.err, cells: [], center: [], price: 0 };
-  const dim = world.getDimension("overworld"), y = s.c.y;
-  let err = null;
-  for (const cell of rc.cells) {
-    if (onBuilding(cell.x, cell.z, t)) { err = "建物の上には引けません"; break; }
-    const b = dim.getBlock({ x: cell.x, y, z: cell.z });
-    if (!b) { err = "まだ読み込まれていません"; break; }
-    if (b.isAir) { err = "地面がない場所には引けません"; break; }
-  }
-  if (!err && !rc.cells.length) err = "道路の範囲がありません";
-  return { waiting: false, err, cells: rc.cells, center: rc.center, halfW: rc.halfW, price: rc.cells.length * ROAD_PRICE };
-}
-
 // ---------- 確定処理 ----------
-function applyExpand(player, s) {
+function apply(player, s) {
   const d = load(), t = d.teams[s.id];
   if (!t || !canBuild(t, player)) return player.sendMessage("建設の権限がありません");
-  const a = analyzeExpand(s, t);
-  if (a.err) return player.sendMessage(`広げられません：${a.err}`);
+  const a = analyze(s, t);
+  if (a.err) return player.sendMessage(`実行できません：${a.err}`);
+  const dim = world.getDimension("overworld"), top = s.c.y;
+
+  if (s.tool === "road") {
+    if (t.money < a.price) return player.sendMessage(`国庫のお金が足りません（${a.price}円）`);
+    t.money -= a.price;
+    save(d);
+    const tiles = a.tiles;
+    system.runJob((function* () {
+      let n = 0;
+      for (const tile of tiles) {
+        try { dim.setBlockType({ x: tile.x, y: top, z: tile.z }, tile.block); } catch {}
+        if (++n % 80 === 0) yield;
+      }
+    })());
+    s.pts = [];
+    s.key = "";
+    return player.sendMessage(`道路を${tiles.length}マス敷きました（-${a.price}円）`);
+  }
+
+  if (s.tool === "shave") {
+    t.money += a.price;
+    t.area = Math.max(0, (t.area ?? START_AREA) - a.fresh.length);
+    save(d);
+    system.runJob((function* () {
+      let n = 0;
+      for (const [x, z] of a.fresh) {
+        for (let y = top + 20; y >= top - 20; y--) {
+          const blk = dim.getBlock({ x, y, z });
+          if (blk && !blk.isAir) try { dim.setBlockType({ x, y, z }, "minecraft:air"); } catch {}
+          if (++n % 80 === 0) yield;
+        }
+      }
+    })());
+    s.corner = null;
+    s.key = "";
+    return player.sendMessage(`土地を${a.fresh.length}マス削りました（返金 +${a.price}円）`);
+  }
+
+  // expand
   if (t.money < a.price) return player.sendMessage(`国庫のお金が足りません（${a.price}円）`);
   t.money -= a.price;
   t.area = (t.area ?? START_AREA) + a.fresh.length;
-  const maxR = a.fresh.reduce((m, [x, z]) => Math.max(m, Math.ceil(Math.hypot(x - s.c.x, z - s.c.z))), 0);
-  if (s.islandIdx >= 0 && t.annexed?.[s.islandIdx]) {
-    t.annexed[s.islandIdx].reach = Math.max(t.annexed[s.islandIdx].reach ?? 36, maxR);
-  } else {
-    t.reach = Math.max(t.reach ?? 36, maxR);
+  const distMax = a.fresh.reduce((m, [x, z]) => Math.max(m, Math.ceil(Math.hypot(x - s.c.x, z - s.c.z))), 0);
+  if (s.islKey === "home") t.reach = Math.max(t.reach ?? 36, distMax);
+  else {
+    const idx = Number(s.islKey.slice(1));
+    if (t.annexed?.[idx]) t.annexed[idx].reach = Math.max(t.annexed[idx].reach ?? 36, distMax);
   }
   save(d);
   const fresh = new Set(a.fresh.map(([x, z]) => `${x},${z}`));
   const has = (x, z) => fresh.has(`${x},${z}`) || a.isLand(x, z) === true;
-  const dim = world.getDimension("overworld"), top = s.c.y;
   system.runJob((function* () {
     let n = 0;
     for (const [x, z] of a.fresh) {
@@ -249,64 +280,6 @@ function applyExpand(player, s) {
   player.sendMessage(`土地を${a.fresh.length}マス広げました（-${a.price}円）`);
 }
 
-function applyShave(player, s) {
-  const d = load(), t = d.teams[s.id];
-  if (!t || !canBuild(t, player)) return player.sendMessage("建設の権限がありません");
-  const a = analyzeShave(s, t);
-  if (a.err) return player.sendMessage(`削れません：${a.err}`);
-  t.money += a.refund;
-  t.area = Math.max(0, (t.area ?? START_AREA) - a.target.length);
-  save(d);
-  const dim = world.getDimension("overworld"), top = s.c.y;
-  system.runJob((function* () {
-    let n = 0;
-    for (const [x, z] of a.target) {
-      for (let y = top + 15; y >= top - 20; y--) {
-        const b = dim.getBlock({ x, y, z });
-        if (b && !b.isAir) {
-          try { dim.setBlockType({ x, y, z }, "minecraft:air"); } catch {}
-          if (++n % 50 === 0) yield;
-        }
-      }
-    }
-  })());
-  s.corner = null;
-  s.key = "";
-  player.sendMessage(`土地を${a.target.length}マス削りました（+${a.refund}円 返金）`);
-}
-
-function applyRoad(player, s) {
-  const d = load(), t = d.teams[s.id];
-  if (!t || !canBuild(t, player)) return player.sendMessage("建設の権限がありません");
-  const a = analyzeRoad(s, t);
-  if (a.err) return player.sendMessage(`引けません：${a.err}`);
-  if (t.money < a.price) return player.sendMessage(`国庫のお金が足りません（${a.price}円）`);
-  t.money -= a.price;
-  save(d);
-  const mat = ROAD_MATS[s.roadMat];
-  const dim = world.getDimension("overworld"), y = s.c.y;
-  const drawLines = mat.fancy && s.roadWidth >= 5;
-  system.runJob((function* () {
-    let n = 0;
-    for (const cell of a.cells) {
-      let block = mat.id;
-      if (drawLines) {
-        if (cell.d >= a.halfW - 0.5) block = "minecraft:stone_bricks"; // 両端の歩道
-        else if (cell.d <= 0.45 && Math.floor(cell.seg / 6) % 2 === 0) block = "minecraft:white_concrete"; // 白線
-      }
-      try {
-        dim.setBlockType({ x: cell.x, y, z: cell.z }, block);
-        const up = dim.getBlock({ x: cell.x, y: y + 1, z: cell.z });
-        if (up && GRASS_CLEAR.has(up.typeId)) dim.setBlockType({ x: cell.x, y: y + 1, z: cell.z }, "minecraft:air");
-      } catch {}
-      if (++n % 60 === 0) yield;
-    }
-  })());
-  s.pts = [];
-  s.key = "";
-  player.sendMessage(`道路を${a.cells.length}マス舗装しました（-${a.price}円）`);
-}
-
 // ---------- 上空視点・設定 ----------
 function unlock(p) {
   try { LOCKS.forEach((c) => p.inputPermissions.setPermissionCategory(c, true)); } catch {}
@@ -323,93 +296,63 @@ const camera = (p, s, ease) => p.camera.setCamera("minecraft:free", {
   easeOptions: { easeTime: ease, easeType: EasingType.Linear },
 });
 
-async function askBrushConfig(player, title, info, cur = { mode: 0, size: 3, height: 50 }) {
-  const modeList = moveToFront([0, 1, 2], cur.mode);
-  const heightList = moveToFront(HEIGHTS, cur.height);
-  const res = await show(player, new ModalFormData().title(title)
-    .dropdown(info, modeList.map((i) => SHAPES[i]))
-    .textField(`サイズ（今 ${cur.size}／丸は半径1〜50、四角は一辺1〜100）`, String(cur.size))
-    .dropdown(`カメラの高さ（今 ${cur.height}マス）`, heightList.map((h) => `${h}マス`)));
-  if (res.canceled) return null;
-  const mode = modeList[res.formValues[0]];
-  const raw = String(res.formValues[1] ?? "").trim();
-  const max = mode === 0 ? MAX_ROUND : MAX_SIDE;
-  const size = raw === "" ? Math.min(cur.size, max) : clampInt(raw, 1, max, Math.min(cur.size, max));
-  const height = heightList[res.formValues[2]];
-  return { mode, size, height };
-}
-
-async function askRoadConfig(player, money, cur = { roadMode: 0, roadWidth: 5, roadMat: 0, height: 50 }) {
-  const mList = moveToFront([0, 1], cur.roadMode);
-  const wList = moveToFront(ROAD_WIDTHS, cur.roadWidth);
-  const matList = moveToFront([0, 1, 2], cur.roadMat);
-  const hList = moveToFront(HEIGHTS, cur.height);
-  const res = await show(player, new ModalFormData().title("道路の設定")
-    .dropdown(`形（1マス${ROAD_PRICE}円／国庫 ${money}円）`, mList.map((i) => ROAD_MODES[i]))
-    .dropdown(`道路の幅（今 ${cur.roadWidth}マス）`, wList.map((w) => `${w}マス`))
-    .dropdown("舗装の種類", matList.map((i) => ROAD_MATS[i].name))
-    .dropdown(`カメラの高さ（今 ${cur.height}マス）`, hList.map((h) => `${h}マス`)));
-  if (res.canceled) return null;
-  return {
-    roadMode: mList[res.formValues[0]],
-    roadWidth: wList[res.formValues[1]],
-    roadMat: matList[res.formValues[2]],
-    height: hList[res.formValues[3]],
-  };
-}
-
-async function landSettings(player, s) {
-  s.paused = true;
+async function openSettings(player, s) {
+  if (s.inMenu) return;
+  s.inMenu = true;
   try {
-    const t = load().teams[s.id];
-    if (!t) return stop(player);
-    const label = s.tool === "road"
-      ? `道路／${ROAD_MODES[s.roadMode]}・幅${s.roadWidth}`
-      : `${s.tool === "shave" ? "土地を削る" : "土地を広げる"}／${SHAPES[s.mode]}・サイズ${s.size}`;
-    const form = new ActionFormData().title("上空モード設定")
-      .body(`${s.islandName}\n${label}／高さ ${s.height}マス`)
-      .button("設定を変える");
-    const hasReset = s.tool === "road" ? s.pts.length > 0 : !!s.corner;
-    if (hasReset) form.button("選んだ点をリセット");
-    form.button("ツールを切り替える（拡張／削る／道路）");
-    form.button("上空視点をやめる（元の視点に戻る）");
-    form.button("続ける");
-    const res = await show(player, form);
-    if (res.canceled) return;
-    let idx = res.selection;
-    if (idx === 0) {
-      if (s.tool === "road") {
-        const cfg = await askRoadConfig(player, t.money, s);
-        if (cfg) { Object.assign(s, cfg); s.pts = []; s.key = ""; camera(player, s, 0.5); }
-      } else {
-        const info = s.tool === "shave" ? "削る形（半額返金）" : `ブラシの形（1マス${BASE_PRICE}円〜／国庫 ${t.money}円）`;
-        const cfg = await askBrushConfig(player, s.tool === "shave" ? "土地を削る設定" : "土地拡張の設定", info, s);
-        if (cfg) {
-          if (cfg.mode !== s.mode) s.corner = null;
-          Object.assign(s, cfg); s.key = ""; camera(player, s, 0.5);
-        }
-      }
-      s.until = system.currentTick + 20 * 300;
-      return;
+    const tools = [["expand", "広げる"], ["shave", "削る（半額返金）"], ["road", "道路を敷く"]];
+    const tName = tools.find(([k]) => k === s.tool)?.[1] ?? "広げる";
+    const res = await show(player, new ActionFormData().title("整備メニュー")
+      .body(`島：${s.islName}\n今のツール：${tName}／高さ：${s.height}マス`)
+      .button("設定を変える（ツール・形・高さ）")
+      .button("選んだ点をリセット")
+      .button("このまま続ける")
+      .button("終了して戻る"));
+    if (res.canceled || res.selection === 2) return;
+    if (res.selection === 1) { s.corner = null; s.pts = []; s.key = ""; return player.sendMessage("選択した点をリセットしました"); }
+    if (res.selection === 3) return stop(player, "元の視点に戻りました");
+
+    const curToolIdx = Math.max(0, tools.findIndex(([k]) => k === s.tool));
+    const curHIdx = Math.max(0, HEIGHTS.indexOf(s.height));
+    const curBIdx = Math.max(0, BRUSHES.findIndex((b) => b.name === s.brush.name));
+    const curWIdx = Math.max(0, ROAD_WIDTHS.indexOf(s.roadWidth));
+    const curMIdx = Math.max(0, ROAD_MATS.findIndex((m) => m.id === s.roadMat.id));
+    const move = (arr, idx) => [arr[idx], ...arr.filter((_, i) => i !== idx)];
+    const tList = move(tools, curToolIdx);
+    const hList = move(HEIGHTS, curHIdx);
+    const bList = move(BRUSHES, curBIdx);
+    const rModes = s.roadMode === "curve" ? [["curve", "カーブ（3点）"], ["straight", "直線（2点）"]] : [["straight", "直線（2点）"], ["curve", "カーブ（3点）"]];
+    const wList = move(ROAD_WIDTHS, curWIdx);
+    const mList = move(ROAD_MATS, curMIdx);
+
+    const cfg = await show(player, new ModalFormData().title("土地・道路の設定")
+      .dropdown("ツール", tList.map((x) => x[1]))
+      .dropdown("カメラの高さ", hList.map((h) => `${h}マス`))
+      .dropdown("ブラシの形（広げる・削る用）", bList.map((b) => b.name))
+      .textField(`丸半径（指定を選んだ時 1〜${MAX_ROUND}）`, String(s.brush.r > 0 ? s.brush.r : 10))
+      .dropdown("道路の形", rModes.map((x) => x[1]))
+      .dropdown("道路の幅", wList.map((w) => `${w}マス`))
+      .dropdown("道路の素材", mList.map((m) => m.name)));
+    if (cfg.canceled) return;
+
+    s.tool = tList[cfg.formValues[0]][0];
+    s.height = hList[cfg.formValues[1]];
+    let brush = bList[cfg.formValues[2]];
+    if (brush.r === -1) {
+      const r = Math.max(1, Math.min(MAX_ROUND, Math.floor(Number(cfg.formValues[3]) || 10)));
+      brush = { name: "丸（半径指定…）", r };
     }
-    if (hasReset) {
-      if (idx === 1) { s.corner = null; s.pts = []; s.key = ""; player.sendMessage("選んだ点をリセットしました"); return; }
-      idx--;
-    }
-    if (idx === 1) {
-      const sw = await show(player, new ActionFormData().title("ツール切り替え")
-        .button("土地を広げる")
-        .button("土地を削る（半額返金）")
-        .button("道路を引く（直線・カーブ）"));
-      if (sw.canceled) return;
-      s.tool = ["expand", "shave", "road"][sw.selection];
-      s.corner = null; s.pts = []; s.key = "";
-      s.until = system.currentTick + 20 * 300;
-      return;
-    }
-    if (idx === 2) stop(player, "元の視点に戻りました");
+    s.brush = brush;
+    s.roadMode = rModes[cfg.formValues[4]][0];
+    s.roadWidth = wList[cfg.formValues[5]];
+    s.roadMat = mList[cfg.formValues[6]];
+    s.corner = null;
+    s.pts = [];
+    s.key = "";
+    s.until = system.currentTick + 20 * 600;
+    camera(player, s, 0.5);
   } finally {
-    if (sessions.has(player.id)) s.paused = false;
+    s.inMenu = false;
   }
 }
 
@@ -417,69 +360,58 @@ export async function landMenu(player, id) {
   const t = load().teams[id];
   if (!canBuild(t, player)) return player.sendMessage("建設の権限がありません");
   if (sessions.has(player.id)) return;
-  const pick = await show(player, new ActionFormData().title("土地・道路")
-    .body(`国庫：${t.money}円／土地：${t.area ?? START_AREA}マス`)
+  const res = await show(player, new ActionFormData().title("土地・道路の整備")
+    .body(`国庫：${t.money}円\n\n上空視点で作業します：\n・歩く操作：カーソル移動\n・コンパス：点を決める／確定\n・しゃがみ＋コンパス：設定／切替／終了`)
     .button("土地を広げる")
     .button("土地を削る（半額返金）")
-    .button("道路を引く（直線・カーブ）"));
-  if (pick.canceled) return;
-  const tool = ["expand", "shave", "road"][pick.selection];
-  const island = nearestIsland(t, player.location);
-  const base = {
-    id, islandIdx: island.idx, islandName: island.name, c: island.center,
-    x: player.location.x, z: player.location.z, tool,
-    mode: 0, size: 3, corner: null,
-    roadMode: 0, roadWidth: 5, roadMat: 0, pts: [],
-    height: 50, paused: false, until: system.currentTick + 20 * 300, key: "", a: null,
+    .button("道路を敷く（直線）")
+    .button("道路を敷く（カーブ）"));
+  if (res.canceled) return;
+
+  const isl = nearestIsland(t, player.location);
+  const p = player.location;
+  const tool = res.selection === 0 ? "expand" : res.selection === 1 ? "shave" : "road";
+  const roadMode = res.selection === 3 ? "curve" : "straight";
+  const s = {
+    id, islKey: isl.key, islName: isl.name, c: isl.center,
+    x: p.x, z: p.z, height: 50,
+    tool, brush: BRUSHES[2], corner: null,
+    roadMode, roadWidth: 5, roadMat: ROAD_MATS[0], pts: [],
+    until: system.currentTick + 20 * 600, key: "", a: null, inMenu: false,
   };
-  if (tool === "road") {
-    const cfg = await askRoadConfig(player, t.money, base);
-    if (!cfg) return;
-    Object.assign(base, cfg);
-  } else {
-    const info = tool === "shave" ? `削る形（半額返金・中心${CORE}マスは保護）` : `ブラシの形（1マス${BASE_PRICE}円〜／国庫 ${t.money}円）`;
-    const cfg = await askBrushConfig(player, tool === "shave" ? "土地を削る設定" : "土地拡張の設定", info, base);
-    if (!cfg) return;
-    Object.assign(base, cfg);
-  }
-  sessions.set(player.id, base);
-  camera(player, base, 1);
+  sessions.set(player.id, s);
+  camera(player, s, 1);
   LOCKS.forEach((c) => player.inputPermissions.setPermissionCategory(c, false));
-  player.sendMessage(`【${island.name}】上空視点：歩く操作で移動、コンパスで決定、しゃがみ＋コンパスで設定・終了`);
+  player.sendMessage(`${isl.name} を整備中：コンパス＝確定、しゃがみ＋コンパス＝設定・終了`);
 }
 
-// main.js から呼ぶ：コンパスを使った時、上空モード中なら true
+// main.js から呼ぶ：コンパスを使った時、土地・道路整備中なら true
 export function landUse(player) {
   const s = sessions.get(player.id);
   if (!s) return false;
-  if (s.paused) return true;
-  if (player.isSneaking) { landSettings(player, s); return true; }
-
-  if (s.tool === "road") {
-    const pt = { x: Math.floor(s.x), z: Math.floor(s.z) };
-    if (s.roadMode === 0) {
-      if (s.pts.length === 0) {
-        s.pts.push(pt); s.key = "";
-        player.sendMessage("始点を決めました。終点へ動かしてコンパスで確定します");
-      } else applyRoad(player, s);
-    } else {
-      if (s.pts.length === 0) {
-        s.pts.push(pt); s.key = "";
-        player.sendMessage("始点を決めました。次はカーブの曲げたい側へ動かしてコンパス");
-      } else if (s.pts.length === 1) {
-        s.pts.push(pt); s.key = "";
-        player.sendMessage("曲げ点を決めました。最後に終点へ動かしてコンパスで確定します");
-      } else applyRoad(player, s);
-    }
+  if (player.isSneaking) {
+    system.run(() => openSettings(player, s));
     return true;
   }
-
-  if (s.mode === 2 && !s.corner) {
-    s.corner = { x: Math.floor(s.x), z: Math.floor(s.z) };
+  const cur = { x: Math.floor(s.x), z: Math.floor(s.z) };
+  if (s.tool === "road") {
+    const need = s.roadMode === "curve" ? 2 : 1;
+    if (s.pts.length < need) {
+      s.pts.push(cur);
+      s.key = "";
+      player.sendMessage(s.roadMode === "curve" && s.pts.length === 1
+        ? "始点を決めました。次は曲がる点（真ん中）に動かしてコンパス"
+        : "次の点に動かして、コンパスで確定します");
+      return true;
+    }
+    apply(player, s);
+    return true;
+  }
+  if (s.brush.r === 0 && !s.corner) {
+    s.corner = cur;
     s.key = "";
-    player.sendMessage("1つ目の角を決めました。対角へ動かしてコンパスで確定します");
-  } else if (s.tool === "shave") applyShave(player, s);
-  else applyExpand(player, s);
+    player.sendMessage("1つ目の角を決めました。もう1つの角に動かしてコンパスで確定します");
+  } else apply(player, s);
   return true;
 }
 
@@ -489,72 +421,54 @@ system.runInterval(() => {
   for (const [id, s] of sessions) {
     const p = world.getAllPlayers().find((x) => x.id === id);
     if (!p || !p.isValid) { sessions.delete(id); continue; }
-    if (s.paused) continue;
     if (system.currentTick > s.until) { stop(p, "時間切れで戻りました"); continue; }
-    const v = p.inputInfo.getMovementVector();
-    const speed = Math.max(0.6, s.height / 60);
-    s.x -= v.x * speed; s.z += v.y * speed;
     const t = load().teams[s.id];
     if (!t) { stop(p); continue; }
+
+    if (!s.inMenu) {
+      const v = p.inputInfo.getMovementVector();
+      const speed = 0.6 * (s.height / 50);
+      s.x -= v.x * speed;
+      s.z += v.y * speed;
+    }
     if (system.currentTick % 4 === 0) camera(p, s, 0.25);
 
-    const key = `${s.tool},${Math.floor(s.x)},${Math.floor(s.z)},${s.mode},${s.size},${s.roadMode},${s.roadWidth},${s.corner ? 1 : 0},${s.pts.length}`;
-    if (key !== s.key) {
-      s.key = key;
-      s.a = s.tool === "road" ? analyzeRoad(s, t) : s.tool === "shave" ? analyzeShave(s, t) : analyzeExpand(s, t);
-    }
-
-    const a = s.a, dim = p.dimension, y = s.c.y + 1.2;
-    const dot = (x, z, pt = a.err ? "minecraft:villager_angry" : "minecraft:villager_happy") => {
-      try { dim.spawnParticle(pt, { x, y, z }); } catch {}
-    };
+    const key = `${s.tool},${s.roadMode},${s.roadWidth},${s.roadMat.id},${s.brush.r},${Math.floor(s.x)},${Math.floor(s.z)},${s.corner ? 1 : 0},${s.pts.length}`;
+    if (key !== s.key) { s.key = key; s.a = analyze(s, t); }
+    const a = s.a;
+    const particle = a.err ? "minecraft:villager_angry" : s.tool === "shave" ? "minecraft:basic_smoke_particle" : "minecraft:villager_happy";
+    const y = s.c.y + 1.2, dim = p.dimension;
+    const dot = (x, z) => { try { dim.spawnParticle(particle, { x, y, z }); } catch {} };
 
     if (s.tool === "road") {
-      if (a.waiting) {
-        dot(Math.floor(s.x) + 0.5, Math.floor(s.z) + 0.5, "minecraft:villager_happy");
-        if (s.pts.length === 1) {
-          const p0 = s.pts[0], cx = Math.floor(s.x), cz = Math.floor(s.z);
-          for (let i = 0; i <= 10; i++) {
-            const tt = i / 10;
-            dot(p0.x + (cx - p0.x) * tt + 0.5, p0.z + (cz - p0.z) * tt + 0.5, "minecraft:enchanting_table_particle");
-          }
-        }
-        const msg = s.pts.length === 0
-          ? "道路：始点を選んでコンパス　しゃがみ＋コンパス：設定／終了"
-          : "道路（カーブ）：曲げ点を選んでコンパス　しゃがみ＋コンパス：設定／終了";
-        p.onScreenDisplay.setActionBar(msg);
+      if (a.tiles?.length) {
+        const step = Math.max(1, Math.floor(a.tiles.length / 40));
+        for (let i = 0; i < a.tiles.length; i += step) dot(a.tiles[i].x + 0.5, a.tiles[i].z + 0.5);
       } else {
-        const step = Math.max(1, Math.ceil(a.center.length / 28));
-        for (let i = 0; i < a.center.length; i += step) {
-          dot(a.center[i].x + 0.5, a.center[i].z + 0.5);
-        }
-        p.onScreenDisplay.setActionBar(a.err
-          ? `§c${a.err}　しゃがみ＋コンパス：設定／終了`
-          : `道路 ${a.cells.length}マス＝${a.price}円（幅${s.roadWidth}）　コンパス：舗装　しゃがみ＋コンパス：設定／終了`);
+        dot(Math.floor(s.x) + 0.5, Math.floor(s.z) + 0.5);
       }
+      p.onScreenDisplay.setActionBar(
+        a.err ? `§c${a.err}` : a.msg ? `${a.msg}　しゃがみ＋コンパス：設定` : `道路 ${a.tiles.length}マス＝${a.price}円　コンパス：確定`
+      );
       continue;
     }
 
-    if (s.mode === 0) {
-      const r = clampInt(s.size, 1, MAX_ROUND, 3) + 0.5;
-      const count = Math.min(48, Math.max(12, Math.round(r * 4)));
-      for (let i = 0; i < count; i++) {
-        const th = (i / count) * Math.PI * 2;
+    const cells = brushCells(s);
+    if (cells && s.brush.r > 0) {
+      const r = s.brush.r + 0.5;
+      const cnt = Math.min(48, Math.max(12, Math.round(r * 6)));
+      for (let i = 0; i < cnt; i++) {
+        const th = (i / cnt) * Math.PI * 2;
         dot(Math.floor(s.x) + 0.5 + Math.cos(th) * r, Math.floor(s.z) + 0.5 + Math.sin(th) * r);
       }
-    } else {
-      const { x1, x2, z1, z2 } = boundsOf(s);
-      const step = Math.max(1, Math.ceil(Math.max(x2 - x1 + 1, z2 - z1 + 1) / 16));
-      for (let x = x1; x <= x2 + 1; x += step) { dot(x, z1); dot(x, z2 + 1); }
-      for (let z = z1; z <= z2 + 1; z += step) { dot(x1, z); dot(x2 + 1, z); }
+    } else if (cells) {
+      const xs = cells.map((c) => c[0]), zs = cells.map((c) => c[1]);
+      const x1 = Math.min(...xs), x2 = Math.max(...xs) + 1, z1 = Math.min(...zs), z2 = Math.max(...zs) + 1;
+      const step = Math.max(2, Math.floor((x2 - x1 + z2 - z1) / 24));
+      for (let x = x1; x <= x2; x += step) { dot(x, z1); dot(x, z2); }
+      for (let z = z1; z <= z2; z += step) { dot(x1, z); dot(x2, z); }
     }
-    const label = s.tool === "shave"
-      ? (a.err ? `§c${a.err}　しゃがみ＋コンパス：設定／終了` : `削る ${a.target.length}マス（+${a.refund}円）　コンパス：確定　しゃがみ＋コンパス：設定／終了`)
-      : (s.mode === 2 && !s.corner
-        ? "1つ目の角を選択　コンパス：角を決める　しゃがみ＋コンパス：設定／終了"
-        : a.err
-          ? `§c${a.err}　しゃがみ＋コンパス：設定／終了`
-          : `追加 ${a.fresh.length}マス＝${a.price}円（高さ${s.height}）　コンパス：確定　しゃがみ＋コンパス：設定／終了`);
-    p.onScreenDisplay.setActionBar(label);
+    const label = s.tool === "shave" ? `削る ${a.fresh.length}マス（返金+${a.price}円）` : `追加 ${a.fresh.length}マス＝${a.price}円`;
+    p.onScreenDisplay.setActionBar(a.err ? `§c${a.err}` : `${label}　コンパス：確定　しゃがみ＋コンパス：設定`);
   }
 }, 2);
