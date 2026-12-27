@@ -12,8 +12,10 @@ const MAT_APT = [["minecraft:cobblestone", 32, "丸石"], ["minecraft:oak_planks
 const MAT_MANSION = [["minecraft:stone", 48, "石"], ["minecraft:iron_ingot", 8, "鉄インゴット"], ["minecraft:glass", 16, "ガラス"]];
 const MAT_COMPLEX = [["minecraft:stone", 96, "石"], ["minecraft:iron_ingot", 16, "鉄インゴット"], ["minecraft:glass", 32, "ガラス"]];
 const MAT_SHOP = [["minecraft:cobblestone", 24, "丸石"], ["minecraft:oak_planks", 16, "オークの木材"]];
+const MAT_BIGSHOP = [["minecraft:stone", 48, "石"], ["minecraft:oak_planks", 32, "オークの木材"], ["minecraft:glass", 16, "ガラス"]];
 const MAT_FARM = [["minecraft:dirt", 16, "土"], ["minecraft:oak_planks", 16, "オークの木材"], ["minecraft:wheat_seeds", 8, "小麦の種"]];
 const MAT_PARK = [["minecraft:oak_planks", 12, "オークの木材"], ["minecraft:oak_log", 8, "オークの原木"]];
+const MAT_BIGPARK = [["minecraft:oak_planks", 24, "オークの木材"], ["minecraft:oak_log", 16, "オークの原木"], ["minecraft:cobblestone", 24, "丸石"]];
 const MAT_HOSPITAL = [["minecraft:stone", 40, "石"], ["minecraft:iron_ingot", 8, "鉄インゴット"], ["minecraft:glass", 12, "ガラス"]];
 const MAT_SCHOOL = [["minecraft:cobblestone", 40, "丸石"], ["minecraft:oak_planks", 24, "オークの木材"], ["minecraft:glass", 12, "ガラス"]];
 const MAT_FAC_S = [["minecraft:stone", 32, "石"], ["minecraft:iron_ingot", 12, "鉄インゴット"]];
@@ -147,9 +149,57 @@ const shop = blueprint(9, 7, 6, (set, box) => {
   set(2, 4, 2, "minecraft:glowstone"); set(6, 4, 2, "minecraft:glowstone");
 });
 
-// ---------- 公園（11×11） ----------
+// ---------- 大型店（17×11、2階建てデパート風） ----------
+const bigshop = blueprint(17, 11, 11, (set, box) => {
+  const WALL = "minecraft:white_concrete", TRIM = "minecraft:brick_block";
+  const PLANK = "minecraft:oak_planks", WOOD = "minecraft:dark_oak_planks";
+  box(0, 1, 0, 16, 11, 10, AIR);
+  box(0, 0, 0, 16, 0, 8, "minecraft:smooth_stone");
+  box(0, 0, 9, 16, 0, 10, "minecraft:polished_andesite"); // 入口前の広場
+  box(0, 1, 0, 16, 8, 8, WALL);
+  box(1, 1, 1, 15, 8, 7, AIR);
+  // 2階の床＋階段吹き抜け
+  box(0, 5, 0, 16, 5, 8, WOOD);
+  box(1, 5, 1, 15, 5, 7, PLANK);
+  box(2, 5, 1, 6, 5, 1, AIR);
+  for (let k = 1; k <= 5; k++) {
+    box(k + 1, 1, 1, k + 1, k, 1, PLANK);
+  }
+  // 柱と屋上
+  for (const [x, z] of [[0, 0], [16, 0], [0, 8], [16, 8]]) box(x, 1, z, x, 9, z, TRIM);
+  box(0, 9, 0, 16, 9, 8, TRIM);
+  box(0, 10, 0, 16, 10, 8, "minecraft:stone_brick_slab");
+  box(1, 10, 1, 15, 10, 7, AIR);
+  // 大きな入口＆ショーウィンドウ
+  box(7, 1, 8, 9, 3, 8, AIR);
+  for (const x of [2, 3, 4, 5, 11, 12, 13, 14]) {
+    for (const y of [2, 3, 6, 7]) set(x, y, 8, "minecraft:glass");
+  }
+  for (const y of [6, 7]) for (const x of [7, 8, 9]) set(x, y, 8, "minecraft:glass");
+  for (const z of [2, 4, 6]) for (const y of [2, 3, 6, 7]) {
+    set(0, y, z, "minecraft:glass_pane"); set(16, y, z, "minecraft:glass_pane");
+  }
+  // 正面の日よけ・看板
+  for (let x = 0; x <= 16; x++) set(x, 4, 9, x % 2 ? "minecraft:white_wool" : "minecraft:red_wool");
+  box(0, 1, 9, 0, 3, 9, "minecraft:oak_fence"); box(16, 1, 9, 16, 3, 9, "minecraft:oak_fence");
+  box(4, 9, 9, 12, 9, 9, WOOD);
+  set(4, 10, 9, "minecraft:lantern"); set(12, 10, 9, "minecraft:lantern");
+  // 1階・2階の内装
+  box(5, 1, 5, 11, 1, 5, WOOD);                      // レジカウンター
+  box(1, 1, 1, 1, 2, 6, "minecraft:bookshelf");      // 棚
+  box(15, 1, 1, 15, 2, 6, "minecraft:bookshelf");
+  box(9, 1, 2, 13, 2, 2, "minecraft:bookshelf");
+  set(13, 1, 5, "minecraft:barrel"); set(14, 1, 5, "minecraft:barrel");
+  box(1, 6, 1, 15, 7, 1, "minecraft:bookshelf");     // 2階商品棚
+  for (const x of [4, 8, 12]) {
+    set(x, 4, 4, "minecraft:sea_lantern");
+    set(x, 8, 4, "minecraft:sea_lantern");
+  }
+});
+
+// ---------- 公園（11×11、改良版：滑り台＋枠つき噴水） ----------
 const park = blueprint(11, 11, 6, (set, box) => {
-  const FENCE = "minecraft:oak_fence", SLAB = "minecraft:oak_slab", STEP = "minecraft:light_gray_concrete";
+  const FENCE = "minecraft:oak_fence", SLAB = "minecraft:oak_slab", SLIDE = "minecraft:light_gray_concrete";
   const tree = (x, z) => {
     box(x - 1, 4, z - 1, x + 1, 5, z + 1, "minecraft:oak_leaves");
     set(x, 6, z, "minecraft:oak_leaves");
@@ -157,27 +207,93 @@ const park = blueprint(11, 11, 6, (set, box) => {
   };
   box(0, 1, 0, 10, 6, 10, AIR);
   box(0, 0, 0, 10, 0, 10, "minecraft:grass_block");
-  box(6, 0, 7, 6, 0, 10, "minecraft:stone_bricks");
+  box(5, 0, 7, 7, 0, 10, "minecraft:stone_bricks");    // 入口の広場と道
   for (let i = 0; i <= 10; i++) {
     set(i, 1, 0, FENCE); set(0, 1, i, FENCE); set(10, 1, i, FENCE);
     if (i < 5 || i > 7) set(i, 1, 10, FENCE);
   }
   set(4, 2, 10, "minecraft:lantern"); set(8, 2, 10, "minecraft:lantern");
+  // 砂場
   box(1, 0, 1, 4, 0, 4, "minecraft:sand");
   for (let i = 1; i <= 4; i++) for (let j = 1; j <= 4; j++)
     if (i === 1 || i === 4 || j === 1 || j === 4) set(i, 1, j, SLAB);
-  box(8, 3, 1, 9, 3, 1, "minecraft:oak_planks");
-  box(8, 1, 1, 9, 2, 1, FENCE); set(8, 4, 1, FENCE);
-  set(9, 2, 2, STEP); set(9, 1, 3, STEP);
+  // 滑り台（改良版：やぐら＋段差＋手すり）
+  box(7, 1, 1, 9, 2, 1, FENCE);
+  box(7, 3, 1, 9, 3, 1, "minecraft:oak_planks");
+  set(7, 4, 1, FENCE); set(9, 4, 1, FENCE);
+  set(8, 2, 2, SLIDE); set(8, 1, 3, SLIDE);
+  set(7, 2, 2, FENCE); set(9, 2, 2, FENCE);
+  set(7, 1, 3, FENCE); set(9, 1, 3, FENCE);
+  set(8, 0, 4, "minecraft:sand");                      // 着地の砂場
+  // ブランコ
   box(1, 1, 7, 1, 3, 7, FENCE); box(4, 1, 7, 4, 3, 7, FENCE);
   box(1, 4, 7, 4, 4, 7, "minecraft:oak_log");
   for (const x of [2, 3]) { box(x, 2, 7, x, 3, 7, "minecraft:iron_bars"); set(x, 1, 7, SLAB); }
+  // 噴水（枠つきで水が外に流れない構造）
+  box(5, 0, 4, 7, 0, 6, "minecraft:stone_bricks");
   box(5, 1, 4, 7, 1, 6, "minecraft:stone_bricks");
   set(6, 1, 5, "minecraft:water");
+  set(5, 2, 4, "minecraft:lantern"); set(7, 2, 6, "minecraft:lantern");
+  // ベンチと花壇
   set(5, 1, 8, SLAB); set(7, 1, 8, SLAB);
   const F = ["minecraft:poppy", "minecraft:dandelion", "minecraft:azure_bluet"];
   [1, 2, 3, 8, 9].forEach((x, i) => set(x, 1, 9, F[i % 3]));
   tree(9, 6); tree(1, 5);
+});
+
+// ---------- 大公園（21×17、中央大噴水・東屋・滑り台・散歩道・木4本） ----------
+const bigpark = blueprint(21, 17, 9, (set, box) => {
+  const FENCE = "minecraft:oak_fence", SLAB = "minecraft:oak_slab", BRICK = "minecraft:stone_bricks";
+  const SLIDE = "minecraft:light_gray_concrete";
+  const tree = (x, z) => {
+    box(x - 1, 4, z - 1, x + 1, 5, z + 1, "minecraft:oak_leaves");
+    set(x, 6, z, "minecraft:oak_leaves");
+    box(x, 1, z, x, 5, z, "minecraft:oak_log");
+  };
+  box(0, 1, 0, 20, 9, 16, AIR);
+  box(0, 0, 0, 20, 0, 16, "minecraft:grass_block");
+  // 十字の散歩道
+  box(9, 0, 1, 11, 0, 16, BRICK);
+  box(1, 0, 7, 19, 0, 9, BRICK);
+  // 外柵と入口
+  for (let x = 0; x <= 20; x++) {
+    set(x, 1, 0, FENCE);
+    if (x < 9 || x > 11) set(x, 1, 16, FENCE);
+  }
+  for (let z = 0; z <= 16; z++) { set(0, 1, z, FENCE); set(20, 1, z, FENCE); }
+  set(8, 2, 16, "minecraft:lantern"); set(12, 2, 16, "minecraft:lantern");
+  // 中央の大噴水（石枠で水を完全囲い込み）
+  box(8, 0, 6, 12, 0, 10, BRICK);
+  box(8, 1, 6, 12, 1, 10, BRICK);
+  box(9, 1, 7, 11, 1, 9, "minecraft:water");
+  box(10, 1, 8, 10, 2, 8, "minecraft:quartz_block");
+  set(10, 3, 8, "minecraft:sea_lantern");
+  for (const [lx, lz] of [[8, 6], [12, 6], [8, 10], [12, 10]]) set(lx, 2, lz, "minecraft:lantern");
+  // 東屋（左上）
+  box(2, 0, 2, 6, 0, 6, "minecraft:oak_planks");
+  for (const [px, pz] of [[2, 2], [6, 2], [2, 6], [6, 6]]) box(px, 1, pz, px, 3, pz, "minecraft:oak_log");
+  box(1, 4, 1, 7, 4, 7, "minecraft:spruce_planks");
+  box(2, 5, 2, 6, 5, 6, "minecraft:spruce_planks");
+  box(3, 6, 3, 5, 6, 5, SLAB);
+  set(4, 3, 4, "minecraft:lantern");
+  box(3, 1, 2, 5, 1, 2, SLAB); box(3, 1, 6, 5, 1, 6, SLAB);
+  // 遊具エリア（右上：砂場＋大型滑り台）
+  box(14, 0, 2, 18, 0, 5, "minecraft:sand");
+  box(15, 1, 2, 17, 2, 2, FENCE);
+  box(15, 3, 2, 17, 3, 2, "minecraft:oak_planks");
+  set(15, 4, 2, FENCE); set(17, 4, 2, FENCE);
+  set(16, 2, 3, SLIDE); set(16, 1, 4, SLIDE);
+  set(15, 2, 3, FENCE); set(17, 2, 3, FENCE);
+  set(15, 1, 4, FENCE); set(17, 1, 4, FENCE);
+  // ベンチと花壇
+  for (const [bx, bz] of [[6, 11], [14, 11], [6, 5], [14, 5]]) set(bx, 1, bz, SLAB);
+  const F = ["minecraft:poppy", "minecraft:dandelion", "minecraft:azure_bluet"];
+  [2, 3, 4, 5, 6, 14, 15, 16, 17, 18].forEach((x, i) => {
+    set(x, 1, 14, F[i % 3]);
+    set(x, 1, 12, F[(i + 1) % 3]);
+  });
+  // 木4本
+  tree(3, 11); tree(17, 11); tree(2, 14); tree(18, 14);
 });
 
 // ---------- 一軒家（9×9） ----------
@@ -437,8 +553,10 @@ const BUILDINGS = {
   mansion: { name: "マンション", cost: 1500, sec: 60, mats: MAT_MANSION, ...mansion },
   complex: { name: "団地", cost: 4000, sec: 120, mats: MAT_COMPLEX, ...complex },
   shop: { name: "商店", cost: 1000, sec: 25, mats: MAT_SHOP, ...shop },
+  bigshop: { name: "大型店", cost: 3500, sec: 70, mats: MAT_BIGSHOP, ...bigshop },
   farm: { name: "農場", cost: 800, sec: 20, mats: MAT_FARM, ...farm },
   park: { name: "公園", cost: 600, sec: 15, mats: MAT_PARK, ...park },
+  bigpark: { name: "大公園", cost: 1800, sec: 45, mats: MAT_BIGPARK, ...bigpark },
   hospital: { name: "病院", cost: 2500, sec: 50, mats: MAT_HOSPITAL, ...hospital },
   school: { name: "学校", cost: 2000, sec: 45, mats: MAT_SCHOOL, ...school },
   factory_s: { name: "小型工場", cost: 2000, sec: 40, mats: MAT_FAC_S, ...factoryS },
