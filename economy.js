@@ -11,6 +11,12 @@ const COLLAPSE_TICKS = 2 * 60 * 20;  // 国家崩壊中、2分ごとに島の外
 const CORE = 12;                     // 中心からこの距離までは崩れない
 const LAND_BASE_PRICE = 3;           // 土地1マスの基準価格（land.jsと同じ）
 const ANNEX_LAND_DISCOUNT = 0.5;     // 併合時の土地代は半額
+const ROAD_BLOCKS = new Set([
+  "minecraft:stone_bricks", "minecraft:polished_andesite", "minecraft:cobblestone",
+  "minecraft:gravel", "minecraft:grass_path", "minecraft:dirt_path",
+  "minecraft:smooth_stone", "minecraft:gray_concrete", "minecraft:black_concrete",
+  "minecraft:stone_brick_slab",
+]);
 const STATS = {                      // 定員(cap)、雇用(jobs)、売上(sales)
   house: { cap: 4 }, apartment: { cap: 10 }, mansion: { cap: 30 }, complex: { cap: 60 },
   shop: { jobs: 5, sales: 20 }, farm: { jobs: 5, sales: 15 }, park: {},
@@ -28,9 +34,11 @@ const UPKEEP = {                     // 建物の維持費（1サイクル）
 };
 const RATES = [0, 50, 80, 100, 120, 150, 200];
 const WORKER_TAX = 5, IDLE_TAX = 2;
-const METERS = ["環境", "食料", "買い物", "医療・教育", "経済"];
+const METERS = ["環境", "空気", "ゆとり", "食料", "買い物", "医療・教育", "経済"];
 const HINTS = [
-  "公園を住宅の近くに建てましょう（工場は離して）",
+  "公園を住宅の近くに建てましょう（公園で挟むとボーナス！）",
+  "工場が住宅に近すぎます。離すか公園を増やして汚染を下げましょう",
+  "住宅の玄関前に道（石レンガ・砂利など）を引くと「ゆとり」が上がります",
   "農場が足りません。農場を建てましょう",
   "住宅の近くに商店を建てましょう",
   "病院や学校を建てましょう",
@@ -62,6 +70,74 @@ const outOfRing = (b, c, r) => [b.x, b.x + b.sx - 1].some((x) =>
   [b.z, b.z + b.sz - 1].some((z) => Math.hypot(x - c.x, z - c.z) > r));
 const clamp = (n) => Math.max(0, Math.min(100, Math.round(n)));
 const stageOf = (t, s) => (t.collapsed ? "国家崩壊" : t.money < 0 ? "借金" : t.money < s.upkeep * 3 ? "財政危機" : "通常");
+const weightedScore = (vals) => {
+  const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
+  const low = Math.min(...vals);
+  return Math.round(avg * 0.65 + low * 0.35);
+};
+function isSandwiched(hx, hz, list) {
+  if (list.length < 2) return false;
+  for (let i = 0; i < list.length; i++) {
+    const ax = list[i].x - hx, az = list[i].z - hz;
+    const al = Math.hypot(ax, az) || 1;
+    for (let j = i + 1; j < list.length; j++) {
+      const bx = list[j].x - hx, bz = list[j].z - hz;
+      const bl = Math.hypot(bx, bz) || 1;
+      if ((ax * bx + az * bz) / (al * bl) < -0.25) return true;
+    }
+  }
+  return false;
+}
+function checkRoadScore(dim, b, center) {
+  let sawUnloaded = false;
+  let best = 0;
+  const test = (x, y, z, d) => {
+    const blk = dim.getBlock({ x, y, z });
+    if (!blk) { sawUnloaded = true; return false; }
+    if (ROAD_BLOCKS.has(blk.typeId)) {
+      if (d === 1) { best = 100; return true; }
+      best = Math.max(best, 75);
+    }
+    return false;
+  };
+  if (!b) {
+    // 仮拠点（入口は +z 側）
+    for (let d = 1; d <= 3; d++) {
+      for (let x = center.x - 2; x <= center.x + 2; x += 2) {
+        if (test(x, center.y, center.z + 3 + d, d)) return { score: 100, tag: "道路あり" };
+      }
+    }
+  } else if (b.f) {
+    // 入口は向きベクトル f の逆側（-f 方向）
+    const ox = -b.f[0], oz = -b.f[1];
+    for (let d = 1; d <= 3; d++) {
+      if (ox !== 0) {
+        const rx = ox > 0 ? b.x + b.sx - 1 + d : b.x - d;
+        for (let z = b.z; z < b.z + b.sz; z += 2) {
+          if (test(rx, b.y, z, d)) return { score: 100, tag: "道路あり" };
+        }
+      } else {
+        const rz = oz > 0 ? b.z + b.sz - 1 + d : b.z - d;
+        for (let x = b.x; x < b.x + b.sx; x += 2) {
+          if (test(x, b.y, rz, d)) return { score: 100, tag: "道路あり" };
+        }
+      }
+    }
+  } else {
+    // 向き未記録の建物・自由建築は4辺をチェック
+    for (let d = 1; d <= 2; d++) {
+      for (let x = b.x; x < b.x + b.sx; x += 2) {
+        if (test(x, b.y, b.z - d, d) || test(x, b.y, b.z + b.sz - 1 + d, d)) return { score: 100, tag: "道路あり" };
+      }
+      for (let z = b.z; z < b.z + b.sz; z += 2) {
+        if (test(b.x - d, b.y, z, d) || test(b.x + b.sx - 1 + d, b.y, z, d)) return { score: 100, tag: "道路あり" };
+      }
+    }
+  }
+  if (best > 0) return { score: best, tag: "道が近い" };
+  if (sawUnloaded) return { score: 65, tag: null };
+  return { score: 40, tag: "道路なし" };
+}
 
 function annexQuote(target) {
   const debt = Math.max(0, -(target.money ?? 0));
@@ -72,6 +148,7 @@ function annexQuote(target) {
 }
 
 function status(t) {
+  const dim = world.getDimension("overworld");
   const buildings = t.buildings ?? [];
   let cap = BASE_CAP, jobs = 0, sales = 0, farms = 0;
   for (const b of buildings) {
@@ -93,23 +170,70 @@ function status(t) {
   // ---- 住宅ごとの満足度＆人口割り当て（快適な家から順に入居） ----
   const near = (h, types, r = RANGE) => buildings.some((b) =>
     types.includes(b.type) && Math.hypot(mid(b).x - h.x, mid(b).z - h.z) <= r);
-  const homeRows = [{ name: "仮拠点", x: t.center.x, z: t.center.z, cap: BASE_CAP, occ: 0, order: 0 }];
+  const factories = buildings.filter((b) => b.type === "factory_s" || b.type === "factory_l")
+    .map((b) => ({ ...mid(b), type: b.type }));
+  const parks = buildings.filter((b) => b.type === "park" || b.type === "bigpark")
+    .map((b) => ({ ...mid(b), type: b.type }));
+
+  const homeRows = [{ name: "仮拠点", x: t.center.x, z: t.center.z, cap: BASE_CAP, occ: 0, order: 0, b: null }];
   buildings.forEach((b, i) => {
     if (HOMES.includes(b.type)) {
       const m = mid(b);
-      homeRows.push({ name: b.label ?? NAMES[b.type] ?? b.type, x: m.x, z: m.z, cap: b.cap ?? STATS[b.type].cap, occ: 0, order: i + 1 });
+      homeRows.push({
+        name: b.label ?? NAMES[b.type] ?? b.type,
+        x: m.x, z: m.z, cap: b.cap ?? STATS[b.type].cap, occ: 0, order: i + 1, b,
+      });
     }
   });
   for (const h of homeRows) {
-    let env = 50;
-    if (near(h, ["park", "bigpark"])) env += 40;
-    if (near(h, ["factory_s"], 15)) env -= 20;
-    if (near(h, ["factory_l"], 25)) env -= 40;
+    const tags = [];
+    // A: 工場の距離減衰 / B: 大気汚染を別枠化
+    let env = 50, pollution = 0;
+    const nearFactories = [];
+    for (const f of factories) {
+      const dist = Math.hypot(f.x - h.x, f.z - h.z);
+      const maxR = f.type === "factory_l" ? 32 : 20;
+      const peak = f.type === "factory_l" ? 80 : 45;
+      if (dist <= maxR) {
+        nearFactories.push(f);
+        pollution += peak * Math.pow(1 - dist / maxR, 1.3);
+        if (dist <= (f.type === "factory_l" ? 16 : 10)) env -= f.type === "factory_l" ? 20 : 10;
+      }
+    }
+    const nearParks = [];
+    let hasBigPark = false, hasPark = false;
+    for (const pk of parks) {
+      const dist = Math.hypot(pk.x - h.x, pk.z - h.z);
+      const maxR = pk.type === "bigpark" ? 30 : 22;
+      if (dist <= maxR) {
+        nearParks.push(pk);
+        if (pk.type === "bigpark") { hasBigPark = true; pollution -= 25 * (1 - dist / maxR); }
+        else { hasPark = true; pollution -= 12 * (1 - dist / maxR); }
+      }
+    }
+    if (hasBigPark) env += 35;
+    else if (hasPark) env += 25;
+
+    // 挟まれボーナス／ペナルティ
+    if (isSandwiched(h.x, h.z, nearFactories)) {
+      pollution += 20; env -= 15; tags.push("工場挟まれ");
+    }
+    if (isSandwiched(h.x, h.z, nearParks)) {
+      pollution -= 10; env += 15; tags.push("公園囲まれ");
+    }
+
     h.env = clamp(env);
+    h.pollution = clamp(pollution);
+    h.air = 100 - h.pollution;
+    const road = checkRoadScore(dim, h.b, t.center);
+    h.comfort = road.score;
+    if (road.tag) tags.push(road.tag);
     h.shop = near(h, ["shop", "bigshop"]) ? 100 : 30;
     h.med = 30 + (near(h, ["hospital"]) ? 35 : 0) + (near(h, ["school"]) ? 35 : 0);
-    h.score = Math.round((h.env + h.shop + h.med) / 3);
+    h.score = weightedScore([h.env, h.air, h.comfort, h.shop, h.med]);
+    h.tags = tags;
   }
+
   let leftPop = Math.min(Math.max(0, pop), cap);
   const sortedHomes = [...homeRows].sort((a, b) => b.score - a.score || a.order - b.order);
   for (const h of sortedHomes) {
@@ -120,19 +244,24 @@ function status(t) {
 
   // 実際の入居人数で重みづけ（人口0の時は定員で重みづけ）
   const useOcc = homeRows.some((h) => h.occ > 0);
-  const sum = [0, 0, 0, 0, 0]; let wsum = 0;
+  const sum = [0, 0, 0, 0, 0, 0, 0]; let wsum = 0, polSum = 0;
   for (const h of homeRows) {
     const w = useOcc ? h.occ : h.cap;
     sum[0] += h.env * w;
-    sum[2] += h.shop * w;
-    sum[3] += h.med * w;
+    sum[1] += h.air * w;
+    sum[2] += h.comfort * w;
+    sum[4] += h.shop * w;
+    sum[5] += h.med * w;
+    polSum += h.pollution * w;
     wsum += w;
   }
   const meters = sum.map((v) => (wsum > 0 ? Math.round(v / wsum) : 30));
-  meters[1] = clamp(30 + 70 * Math.min(1, (farms * FOOD_PER_FARM) / Math.max(pop, 1)));
+  meters[3] = clamp(30 + 70 * Math.min(1, (farms * FOOD_PER_FARM) / Math.max(pop, 1)));
   const rate = pop > 0 ? employed / pop : 1;
-  meters[4] = clamp(40 + 60 * rate * 0.6 + (100 - pr) * 0.3);
-  const sat = Math.round(meters.reduce((a, b) => a + b, 0) / 5);
+  meters[6] = clamp(40 + 60 * rate * 0.6 + (100 - pr) * 0.3);
+  const pollutionAvg = wsum > 0 ? Math.round(polSum / wsum) : 0;
+  // C: 一番低いメーターを重く反映
+  const sat = weightedScore(meters);
 
   // ---- 職場ごとの雇用割り当て（最大剰余法でぴったり配分） ----
   const jobRows = buildings
@@ -152,7 +281,7 @@ function status(t) {
     }
   }
 
-  return { cap, jobs, pop, employed, idle: pop - employed, pr, cr, popTax, corpTax, upkeep, area, meters, sat, homeRows, jobRows };
+  return { cap, jobs, pop, employed, idle: pop - employed, pr, cr, popTax, corpTax, upkeep, area, meters, sat, pollutionAvg, homeRows, jobRows };
 }
 const growth = (sat) => (sat >= 70 ? 3 : sat >= 50 ? 2 : sat >= 30 ? 1 : 0);
 
@@ -305,7 +434,8 @@ async function buildingPopMenu(player, id) {
   const s = status(t);
   const lines = ["【住宅（快適な順に入居）】"];
   s.homeRows.forEach((h, i) => {
-    lines.push(`${i === 0 ? "・" : `#${i} `}${h.name}　${h.occ}/${h.cap}人（快適 ${h.score}）`);
+    const tagText = h.tags.length ? ` / ${h.tags.join("・")}` : "";
+    lines.push(`${i === 0 ? "・" : `#${i} `}${h.name}　${h.occ}/${h.cap}人（快適 ${h.score}${tagText}）`);
   });
   lines.push("", "【職場（雇用配分）】");
   if (s.jobRows.length) {
@@ -341,8 +471,10 @@ export async function infoMenu(player, id) {
       `人口 ${s.pop}人 / 定員 ${s.cap}人`,
       `就職 ${s.employed}人 / 仕事の枠 ${s.jobs}人　自宅警備員 ${s.idle}人`,
       note, "",
-      `満足度 ${s.sat}（${mood}）`,
-      ...METERS.map((n, i) => `${n}　${bar(s.meters[i])} ${s.meters[i]}`),
+      `満足度 ${s.sat}（${mood}／最低メーター重視）`,
+      ...METERS.map((n, i) => i === 1
+        ? `${n}　${bar(s.meters[i])} ${s.meters[i]}（汚染${s.pollutionAvg}）`
+        : `${n}　${bar(s.meters[i])} ${s.meters[i]}`),
       `ヒント：${HINTS[low]}`, "",
       `税率　人口税 ${s.pr}%／企業税 ${s.cr}%`,
       `次の税収の目安 +${s.popTax + s.corpTax}円（人口税 ${s.popTax}／企業税 ${s.corpTax}）`,
